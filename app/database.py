@@ -387,7 +387,7 @@ def get_api_key_by_hash(key_hash: str) -> Optional[Dict[str, Any]]:
 def update_api_key_last_used(key_id: int) -> None:
     now = time.time()
     last_flushed = _api_key_last_used_cache.get(key_id, 0.0)
-    if now - last_flushed < 300.0:
+    if now - last_flushed < 1800.0:
         return
     _api_key_last_used_cache[key_id] = now
     with _write_lock:
@@ -578,7 +578,7 @@ def record_device_traffic_only(pkt: Dict[str, Any]) -> None:
         buffer_device_traffic(src_ip, pkt.get("src_mac", ""), src_container, length, 0, 1, 0, proto, now)
     if dst_ip and is_lan_ip(dst_ip):
         buffer_device_traffic(dst_ip, pkt.get("dst_mac", ""), dst_container, 0, length, 0, 1, proto, now)
-    if now - _last_device_flush > 60.0 or len(_device_buffer) > 200:
+    if now - _last_device_flush > 600.0 or len(_device_buffer) > 200:
         flush_device_buffer()
 
 
@@ -770,8 +770,9 @@ def get_device_stats(
     search: Optional[str] = None,
     filter_type: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
-    flush_device_buffer()
     now = time.time()
+    with _device_buffer_lock:
+        buffered_copy = {ip: dict(dev, protos=set(dev["protos"])) for ip, dev in _device_buffer.items()}
     conn = get_conn()
     cur = conn.cursor()
 
@@ -787,10 +788,7 @@ def get_device_stats(
         sql += " AND (ip LIKE ? OR hostname LIKE ? OR container_name LIKE ? OR protocols LIKE ?)"
         params.extend([s_val, s_val, s_val, s_val])
 
-    if filter_type == "active":
-        sql += " AND last_seen > ?"
-        params.append(now - 900.0)
-    elif filter_type == "docker":
+    if filter_type == "docker":
         sql += " AND container_name != ''"
     elif filter_type == "lan":
         sql += " AND (ip LIKE '192.168.%' OR ip LIKE '10.%') AND container_name = ''"
@@ -802,11 +800,57 @@ def get_device_stats(
     raw_rows = cur.fetchall()
     conn.close()
 
-    out = []
+    merged: Dict[str, Dict[str, Any]] = {}
     for r in raw_rows:
         d = dict(r)
+        ip = d.get("ip") or ""
+        if ip in buffered_copy:
+            buf = buffered_copy.pop(ip)
+            d["bytes_sent"] = int(d.get("bytes_sent") or 0) + buf["b_sent"]
+            d["bytes_recv"] = int(d.get("bytes_recv") or 0) + buf["b_recv"]
+            d["packets_sent"] = int(d.get("packets_sent") or 0) + buf["p_sent"]
+            d["packets_recv"] = int(d.get("packets_recv") or 0) + buf["p_recv"]
+            d["total_bytes"] = d["bytes_sent"] + d["bytes_recv"]
+            d["last_seen"] = max(float(d.get("last_seen") or 0.0), float(buf["last_seen"]))
+            if buf["mac"] and buf["mac"] != "L3/TUNNEL":
+                d["mac"] = buf["mac"]
+            if buf["container"]:
+                d["container_name"] = buf["container"]
+            existing_protos = set(filter(None, (d.get("protocols") or "").split(",")))
+            d["protocols"] = ",".join(sorted(existing_protos | buf["protos"]))
+        merged[ip] = d
+
+    for ip, buf in buffered_copy.items():
+        protos_str = ",".join(sorted(buf["protos"]))
+        if search:
+            sl = search.lower()
+            if not (sl in ip.lower() or sl in (buf["container"] or "").lower() or sl in protos_str.lower()):
+                continue
+        if filter_type == "docker" and not buf["container"]:
+            continue
+        if filter_type == "lan" and not ((ip.startswith("192.168.") or ip.startswith("10.")) and not buf["container"]):
+            continue
+        merged[ip] = {
+            "ip": ip,
+            "mac": buf["mac"],
+            "hostname": "",
+            "container_name": buf["container"],
+            "bytes_sent": buf["b_sent"],
+            "bytes_recv": buf["b_recv"],
+            "packets_sent": buf["p_sent"],
+            "packets_recv": buf["p_recv"],
+            "total_bytes": buf["b_sent"] + buf["b_recv"],
+            "protocols": protos_str,
+            "first_seen": buf["last_seen"],
+            "last_seen": buf["last_seen"],
+        }
+
+    out = []
+    for d in sorted(merged.values(), key=lambda x: float(x.get("last_seen") or 0.0), reverse=True):
         last_s = float(d.get("last_seen") or 0.0)
         is_online = (now - last_s) < 900.0
+        if filter_type == "active" and not is_online:
+            continue
         mac = d.get("mac") or ""
         container = d.get("container_name") or ""
         ip = d.get("ip") or ""
@@ -829,6 +873,8 @@ def get_device_stats(
         d["vendor"] = vendor
         d["device_type"] = device_type
         out.append(d)
+        if len(out) >= min(500, max(1, limit)):
+            break
 
     return out
 

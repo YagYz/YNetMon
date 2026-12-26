@@ -28,5 +28,10 @@ services:
       - YNETMON_DB=/app/data/ynetmon.db
       - YNETMON_ADMIN_USER=${YNETMON_ADMIN_USER:-}
       - YNETMON_ADMIN_PASS=${YNETMON_ADMIN_PASS:-}
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
     labels:
       - "com.centurylinklabs.watchtower.enable=true"
